@@ -20,6 +20,8 @@ All documentation for the CentrexOS project lives here.
 | [../branding/README.md](../branding/README.md) | Branding assets and installation |
 | [../tooling/README.md](../tooling/README.md) | Release and CI tooling reference |
 | [../CONTRIBUTING.md](../CONTRIBUTING.md) | How to contribute |
+| [../CHANGELOG.md](../CHANGELOG.md) | CentrexOS version changelog |
+| [../kernel/CHANGELOG.md](../kernel/CHANGELOG.md) | Kernel series and config changelog |
 
 ---
 
