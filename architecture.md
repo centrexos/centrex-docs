@@ -6,37 +6,34 @@ This document describes the system architecture: how the components relate to ea
 
 ## High-Level Overview
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                          User Space                             │
-│                                                                 │
-│   ┌──────────────┐   ┌──────────────┐   ┌──────────────────┐  │
-│   │  KDE Plasma  │   │    GNOME     │   │  Other / Minimal │  │
-│   └──────┬───────┘   └──────┬───────┘   └────────┬─────────┘  │
-│          └──────────────────┼──────────────────── ┘            │
-│                             │                                   │
-│                    ┌────────▼────────┐                          │
-│                    │     cxpkg       │  ← user-facing CLI       │
-│                    │  (pkg manager)  │                          │
-│                    └────────┬────────┘                          │
-│                             │                                   │
-│                    ┌────────▼────────┐                          │
-│                    │    Resolver     │  ← dep sort + conflict   │
-│                    │    Engine       │    detection             │
-│                    └──┬──────┬───┬───┘                          │
-│                       │      │   │                              │
-│              ┌────────┘  ┌───┘   └───────┐                     │
-│              ▼           ▼               ▼                      │
-│         ┌────────┐  ┌────────┐   ┌──────────┐                  │
-│         │  APT   │  │  DNF   │   │ Flatpak  │                  │
-│         │Backend │  │Backend │   │ Backend  │                  │
-│         └────────┘  └────────┘   └──────────┘                  │
-│                                                                 │
-│   ┌──────────────────────────────────────────────┐             │
-│   │               Centrex Core                   │             │
-│   │  (bootstrapper + packaging engine + ELF patcher) │        │
-│   └──────────────────────────────────────────────┘             │
-└─────────────────────────────────────────────────────────────────┘
+```text
+┌─────────────────────────────────────────────────────────────────────┐
+│                            User Space                               │
+│                                                                     │
+│   ┌──────────────┐   ┌──────────────┐   ┌──────────────────┐      │
+│   │  KDE Plasma  │   │    GNOME     │   │  Other / Minimal │      │
+│   └──────┬───────┘   └──────┬───────┘   └────────┬─────────┘      │
+│          └──────────────────┼─────────────────────┘                │
+│                             │                                       │
+│                    ┌────────▼────────┐                              │
+│                    │     cxpkg       │  ← user-facing CLI           │
+│                    │  (pkg manager)  │                              │
+│                    └────────┬────────┘                              │
+│                             │                                       │
+│              ┌──────────────┼──────────────┐                       │
+│              ▼              ▼              ▼                        │
+│         ┌────────┐   ┌──────────┐  ┌──────────────────────────┐   │
+│         │  APT   │   │  Flatpak │  │   Centrex Core API       │   │
+│         │Backend │   │ Backend  │  │  /run/centrex/core.sock  │   │
+│         └────────┘   └──────────┘  └──────────┬───────────────┘   │
+│                                               (privileged)         │
+└───────────────────────────────────────────────┼─────────────────────┘
+                                                │  (root)
+                                    ┌───────────▼──────────────┐
+                                    │   centrex-core --daemon  │
+                                    │   Bootstrapper · Store   │
+                                    │   ELF patcher            │
+                                    └──────────────────────────┘
           │
           ▼
 ┌──────────────────┐    ┌──────────────────┐
@@ -52,13 +49,14 @@ This document describes the system architecture: how the components relate to ea
 
 ### Centrex Core (`core/`)
 
-The lowest Rust layer. It is responsible for:
+The root-privilege layer of CentrexOS. It is responsible for:
 
+- **Privileged API daemon** — a Unix-socket server (`/run/centrex/core.sock`) that runs as root and accepts JSON commands from non-root callers. This is the only path through which package installation, removal, and index updates happen in container deployments. The socket is owned `root:centrex 0660` so only the `centrex` group (gid 1000) can connect.
 - **Rootfs extraction** — unpacking a `.tar.xz` base filesystem to a target directory
-- **Layout finalization** — writing `/etc/os-release`, creating centrex store directories, removing upstream package manager binaries so cxpkg is the only package interface
+- **Layout finalization** — writing `/etc/os-release`, creating centrex store directories, removing upstream package-manager binaries so `cxpkg` is the only package interface
 - **Packaging engine** — parsing gzip-compressed DNF XML repository metadata and patching ELF binary `RUNPATH` entries so binaries can find libraries inside the centrex store
 
-The core is kept intentionally narrow. It does not implement package resolution or installation — that is cxpkg's job.
+The core daemon is intentionally narrow. Resolution and user interaction are cxpkg's responsibility; the core just executes the privileged primitive.
 
 ### cxpkg (`cxpkg/`)
 
@@ -71,7 +69,7 @@ The user-facing package manager. It provides:
 
 **Data flow for `cxpkg install firefox`:**
 
-```
+```text
 User input
     │
     ▼
@@ -101,6 +99,7 @@ Group packages by backend
 The resolver is a pure function: given a set of package names and the backend registry, it returns a `ResolutionPlan` — no I/O, no side effects.
 
 Steps:
+
 1. BFS from each requested package name through the dependency graph
 2. Kahn's algorithm for topological sort (detects cycles)
 3. Conflict check: no package in the install set may list another in its `conflicts` field
@@ -153,7 +152,7 @@ A fully self-contained Rust TUI application. It does not call cxpkg — it deplo
 
 **Installation pipeline:**
 
-```
+```text
 Screen: Welcome
     │
     ▼
@@ -193,7 +192,7 @@ The kernel module contains:
 Key tuning decisions:
 
 | Setting | Value | Reason |
-|---|---|---|
+| --- | --- | --- |
 | `CONFIG_PREEMPT` | `y` (full preemption) | Lower UI latency on desktops |
 | `CONFIG_HZ` | 1000 | Finer-grained scheduling ticks |
 | `CONFIG_SCHED_BORE` | `y` | BORE scheduler — rewards bursty tasks |
@@ -208,18 +207,17 @@ Both desktop layers follow the same pattern: they contain only **configuration a
 **KDE (`desktop-kde/`)**
 
 | Path | Purpose |
-|---|---|
+| --- | --- |
 | `defaults/kdeglobals` | Global KDE settings (fonts, colours, widget style) |
 | `defaults/plasma-workspace.conf` | Plasma shell, compositor, wallpaper |
 | `themes/colors/CentrexDark.colors` | Full KDE colour scheme |
 | `sddm/centrex-sddm/Main.qml` | SDDM login screen (QML) |
 | `kwin/scripts/` | KWin scripting rules |
-| `plasma/look-and-feel/` | Plasma look-and-feel package metadata |
 
 **GNOME (`desktop-gnome/`)**
 
 | Path | Purpose |
-|---|---|
+| --- | --- |
 | `gsettings/centrex.gschema.override` | All gsettings defaults in one file |
 | `extensions/extensions.list` | Curated extension set |
 | `packages/packages.list` | apt/dnf/flatpak package list for the GNOME desktop |
@@ -228,7 +226,7 @@ Both desktop layers follow the same pattern: they contain only **configuration a
 ### Branding (`branding/`)
 
 | Asset | Format | Purpose |
-|---|---|---|
+| --- | --- | --- |
 | `logo/centrexos.svg` | SVG | Primary colour logo |
 | `logo/centrexos-white.svg` | SVG | White/monochrome variant |
 | `colors.json` | JSON | Canonical brand palette |
@@ -237,11 +235,59 @@ Both desktop layers follow the same pattern: they contain only **configuration a
 
 ---
 
+## Container Deployment
+
+CentrexOS ships a container image (`make container`) in addition to the bootable ISO. The container enforces a strict non-root model.
+
+### Security model
+
+```text
+┌─────────────────────────────────────────────────────────┐
+│  Container (docker run centrexos:0.3.0)                 │
+│                                                         │
+│  ENTRYPOINT (root)                                      │
+│    └─► centrex-core --daemon ──► /run/centrex/core.sock │
+│              │ (root:centrex 0660)                      │
+│              ▼                                          │
+│    exec gosu centrex <cmd>                              │
+│                                                         │
+│  All interactive use (uid=1000, gid=1000)               │
+│    └─► centrex-core --api-call '{"cmd":"pkg-install"…}' │
+│              │                                          │
+│              └─► socket ──► daemon ──► apt-get install  │
+└─────────────────────────────────────────────────────────┘
+```
+
+- **Root access is prohibited** for the default container user. All interactive shells and commands run as `centrex` (uid/gid 1000).
+- **Privileged operations** (package install/remove, system config) must go through the core API socket. The socket is not writable by the `centrex` user directly — only through the `centrex-core --api-call` client which serialises the request over the socket.
+- The entrypoint starts as root solely to launch the daemon, then immediately drops to `centrex` via `gosu`.
+- Running `docker run --user centrex` bypasses the daemon start; package operations will fail until the daemon is running separately.
+
+### Container build
+
+```sh
+make container              # builds image + exports releases/centrexos-<VERSION>-container.tar.gz
+make container-release      # full release: ISO + container in one pass
+```
+
+The build pipeline (`build/build-container.sh`) does not require root — it uses `docker build`.
+
+---
+
 ## Design Decisions
 
 ### Why Rust for the core tools?
 
 Safety guarantees (no buffer overflows in the installer), good performance, single-binary deployment (no runtime dependency), and strong tooling (cargo, clippy, rustfmt). The Rust toolchain also aligns with the project's long-term goal of an immutable upgrade system.
+
+### Why a Unix socket for the core API rather than setuid binaries?
+
+Setuid binaries are a per-binary privilege escalation mechanism with no audit trail and no request validation layer. A Unix socket daemon can:
+
+- Validate and log every request before executing it
+- Be killed and restarted independently of the callers
+- Be disabled entirely (`CENTREX_DAEMON=0`) for rootless or CI environments
+- Be extended with authentication (peer credential check) without changing callers
 
 ### Why wrap CLI tools in backends rather than linking libraries?
 
@@ -260,19 +306,21 @@ Calamares is a capable installer, but it requires Python/QML and a significant r
 ## Data Stores
 
 | Store | Location | Managed by |
-|---|---|---|
+| --- | --- | --- |
 | Installed package state | delegated to apt/dnf/flatpak | respective backends |
 | cxpkg config | `/etc/cxpkg/config.toml` | cxpkg |
 | cxpkg cache | `/var/cache/cxpkg/` | cxpkg |
 | Centrex store | `/opt/centrex_store/` | centrex-core |
 | Package metadata | `/usr/share/centrexos/metadata/` | package |
+| Core API socket | `/run/centrex/core.sock` | centrex-core daemon |
 
 ---
 
 ## Security Model
 
 - **AppArmor** is enabled in the kernel config and active by default; profiles ship in the system package
-- **cxpkg install** requires root for APT and DNF backends; Flatpak operations run as the calling user
+- **Container deployments** prohibit root shell access; all privileged operations go through `centrex-core --daemon` via `/run/centrex/core.sock` (group-restricted, mode 0660)
+- **cxpkg install** on a desktop system requires root for APT and DNF backends; Flatpak operations run as the calling user
 - The installer hashes passwords with SHA-512 crypt (via `openssl passwd -6`) — plain-text passwords are never stored
 - EFI Secure Boot is on the roadmap; the current kernel is unsigned
 
@@ -281,9 +329,10 @@ Calamares is a capable installer, but it requires Python/QML and a significant r
 ## Future Architecture
 
 | Area | Planned change |
-|---|---|
+| --- | --- |
 | Immutable upgrades | A-B root partition scheme with atomic switchover |
 | Package repo server | Self-hosted OCI-compatible repository for centrex-specific packages |
 | Software Centre | GTK4/QML GUI frontend to cxpkg |
 | Remote metadata | cxpkg fetches centrex-native metadata from the package repo server |
 | Sandboxed packages | Per-application namespaces with Landlock integration |
+| Core API authentication | Peer-credential check on socket connections (uid/gid verification) |

@@ -8,14 +8,16 @@ A reference for active contributors. Covers the build system, coding standards, 
 
 1. [Build System](#build-system)
 2. [Rust Codebase Standards](#rust-codebase-standards)
-3. [cxpkg Internals](#cxpkg-internals)
-4. [Installer Internals](#installer-internals)
-5. [Kernel Development](#kernel-development)
-6. [Desktop Layers](#desktop-layers)
-7. [Metadata System](#metadata-system)
-8. [CI Pipeline](#ci-pipeline)
-9. [Release Process](#release-process)
-10. [Debugging](#debugging)
+3. [Centrex Core Internals](#centrex-core-internals)
+4. [cxpkg Internals](#cxpkg-internals)
+5. [Installer Internals](#installer-internals)
+6. [Container Development](#container-development)
+7. [Kernel Development](#kernel-development)
+8. [Desktop Layers](#desktop-layers)
+9. [Metadata System](#metadata-system)
+10. [CI Pipeline](#ci-pipeline)
+11. [Release Process](#release-process)
+12. [Debugging](#debugging)
 
 ---
 
@@ -25,27 +27,32 @@ All top-level operations go through `make`. The root `Makefile` delegates to ind
 
 ### Make targets
 
-| Target | What it does |
-|---|---|
-| `make build` | Builds `centrex-core` and `cxpkg` in release mode |
-| `make build-core` | Builds `centrex-core` only |
-| `make build-cxpkg` | Builds `cxpkg` only |
-| `make test` | Runs `cargo test` for core and cxpkg |
-| `make fmt` | Runs `cargo fmt` on all crates |
-| `make check` | Runs `cargo clippy -- -D warnings` on all crates |
-| `make install` | Installs binaries to `/usr/local/bin` (requires root) |
-| `make iso` | Builds a bootable ISO (requires root + debootstrap) |
-| `make clean` | Removes `target/` directories and `/tmp/centrexos-build` |
-| `make sync` | Updates all git submodules |
-| `make bootstrap` | One-shot environment setup |
-| `make help` | Prints all targets with descriptions |
+| Target | What it does | Root? |
+| --- | --- | --- |
+| `make build` | Builds all Rust components in release mode | No |
+| `make build-core` | Builds `centrex-core` only | No |
+| `make build-cxpkg` | Builds `cxpkg` only | No |
+| `make build-installer` | Builds `centrex-installer` only | No |
+| `make test` | Runs `cargo test` for core and cxpkg | No |
+| `make fmt` | Runs `cargo fmt` on all crates | No |
+| `make check` | Runs `cargo clippy -- -D warnings` on all crates | No |
+| `make iso` | Builds a bootable ISO (debootstrap + squashfs) | sudo inside |
+| `make container` | Builds Docker image → `releases/*.tar.gz` | No (needs docker) |
+| `make container-release` | Full release: ISO + container in one pass | sudo for ISO |
+| `make install` | Installs binaries to `/usr/local/bin` | sudo inside |
+| `make clean` | Removes `target/` directories and build scratch dirs | No |
+| `make sync` | Updates all git submodules | No |
+| `make bootstrap` | One-shot environment setup | No |
+| `make help` | Prints all targets with descriptions | No |
 
 ### Environment variables
 
 ```sh
-VERSION=0.2.0  make iso   # Override release version
-ARCH=amd64     make iso   # Override target architecture
-JOBS=8         # Used by kernel/scripts/build-kernel.sh
+VERSION=0.3.0  make iso            # Override release version
+ARCH=amd64     make iso            # Override target architecture
+SERIES=7.0     make kernel         # Override kernel series
+DESKTOP=gnome  make dist           # Override desktop environment
+JOBS=8         make kernel         # Parallel kernel build jobs
 ```
 
 ---
@@ -84,7 +91,7 @@ Follow Rust convention: `snake_case` for functions and variables, `UpperCamelCas
 
 Module names reflect the concept, not the file structure:
 
-```
+```text
 cxpkg/src/
   backend/        ← not "backends" or "pkg_backends"
     mod.rs
@@ -123,11 +130,68 @@ fn apt_search_returns_results() { ... }
 
 ---
 
-## cxpkg Internals
+## Centrex Core Internals
 
 ### Module map
 
+```text
+core/src/
+├── main.rs          Entry point — routes CLI subcommands
+├── api.rs           Privileged API daemon + non-root client
+├── bootstrapper.rs  CoreBootstrapper: rootfs extraction + layout finalization
+└── translator.rs    PackagingEngine: DNF metadata parser + ELF rpath patcher
 ```
+
+### API daemon (`api.rs`)
+
+The daemon listens on `/run/centrex/core.sock` and dispatches JSON commands as root. The socket is `root:centrex 0660` — only members of the `centrex` group can connect.
+
+**Wire protocol:** newline-delimited JSON, one request per connection.
+
+```json
+→ {"cmd":"pkg-install","packages":["curl"]}
+← {"ok":true,"data":{"op":"install","output":"..."}}
+
+→ {"cmd":"status"}
+← {"ok":true,"data":{"version":"0.3.0","container":true,...}}
+```
+
+**Adding a new command:**
+
+1. Add a variant to the `Request` enum in `api.rs` with `#[serde(rename = "your-cmd")]`
+2. Add a match arm in `dispatch()` that calls a new function
+3. The function must return `ApiResponse::ok(...)` or `ApiResponse::err(...)`
+4. Document the command in `core/README.md`
+
+**Running the daemon in development:**
+
+```sh
+sudo RUST_LOG=debug cargo run --manifest-path core/Cargo.toml -- --daemon
+```
+
+Then in another terminal:
+
+```sh
+cargo run --manifest-path core/Cargo.toml -- --api-call '{"cmd":"status"}'
+```
+
+### Bootstrapper (`bootstrapper.rs`)
+
+`CoreBootstrapper::new(target_path)` is stateless. It operates on the filesystem at `target_path` and provides:
+
+- `extract_local_rootfs(archive_path)` — unpacks a `.tar.xz` to `target_path`
+- `finalize_core_layout()` — calls three helpers in sequence:
+  - `write_os_release()` — writes `/etc/os-release` identifying the system as CentrexOS
+  - `create_centrex_dirs()` — creates the cxpkg cache/lib/config dirs and the centrex store
+  - `disable_foreign_package_managers()` — removes `apt`, `apt-get`, `dnf`, `rpm` binaries so `cxpkg` is the only interface end users see
+
+---
+
+## cxpkg Internals
+
+### cxpkg module map
+
+```text
 cxpkg/src/
 ├── main.rs          entry point: build registry, dispatch CLI command
 ├── cli.rs           clap Cli struct and Commands enum
@@ -179,15 +243,15 @@ dir          = "/var/cache/cxpkg"
 max_age_days = 7
 ```
 
-In development, you can override by creating the file at a custom path and setting the `CXPKG_CONFIG` env variable (to be implemented — currently hardcoded to `/etc/cxpkg/config.toml`).
+In container deployments, flatpak is disabled by default (`containers/cxpkg.config.toml` ships with `flatpak_enabled = false`).
 
 ---
 
 ## Installer Internals
 
-### Module map
+### Installer module map
 
-```
+```text
 installer/src/
 ├── main.rs
 ├── config/
@@ -229,7 +293,56 @@ installer/src/
 
 The installer can be run in any terminal and navigated through all screens with keyboard input. Disk operations (`parted`, `mkfs.*`, `unsquashfs`) are only called when the user confirms on the Summary screen. Navigate to the Summary screen and press `Esc` to go back without triggering any writes.
 
-For automated testing, the `App::new()` method accepts a mock disk list in future (tracked in the roadmap).
+---
+
+## Container Development
+
+### Building the container image
+
+```sh
+make build        # compile Rust binaries first
+make container    # docker build → releases/centrexos-<VERSION>-container.tar.gz
+```
+
+No root is required. The build script (`build/build-container.sh`) uses `docker build`.
+
+### Running locally
+
+```sh
+docker load < releases/centrexos-0.3.0-container.tar.gz
+docker run --security-opt no-new-privileges:true -it centrexos:0.3.0
+```
+
+You will be dropped into a bash shell as the `centrex` user (uid 1000). The core API daemon is already running in the background.
+
+### Calling the API from inside the container
+
+```sh
+# Status check
+centrex-core --api-call '{"cmd":"status"}'
+
+# Install a package (goes through root daemon — no sudo needed)
+centrex-core --api-call '{"cmd":"pkg-install","packages":["curl"]}'
+
+# Refresh package index
+centrex-core --api-call '{"cmd":"pkg-update"}'
+```
+
+### Daemon-less mode (CI / rootless)
+
+Set `CENTREX_DAEMON=0` to skip daemon startup. Package operations will fail, but status and sys-info calls work if you manually start the daemon elsewhere.
+
+```sh
+docker run -e CENTREX_DAEMON=0 centrexos:0.3.0 centrex-core --status
+```
+
+### Container file layout
+
+| File | Purpose |
+| --- | --- |
+| `containers/Dockerfile` | Image definition; FROM debian:stable-slim |
+| `containers/entrypoint.sh` | Starts daemon as root, drops to centrex user |
+| `build/build-container.sh` | Build pipeline: stage → docker build → docker save |
 
 ---
 
@@ -244,7 +357,7 @@ KERNEL_VERSION=6.12 JOBS=8 ./scripts/build-kernel.sh
 
 Output:
 
-```
+```text
 kernel/output/boot/vmlinuz-6.12.0-centrex
 kernel/output/boot/System.map-6.12.0-centrex
 kernel/output/modules/lib/modules/6.12.0-centrex/
@@ -253,9 +366,11 @@ kernel/output/modules/lib/modules/6.12.0-centrex/
 ### Adding a kernel patch
 
 1. Generate the patch against the upstream kernel source:
+
    ```sh
    git diff v6.12..your-branch > kernel/patches/NNNN-short-description.patch
    ```
+
 2. Name it with a zero-padded sequence number: `0003-my-patch.patch`
 3. Test that `./scripts/apply-patches.sh` applies it cleanly
 4. Document the patch in the patch header (author, subject, description of changes)
@@ -286,21 +401,17 @@ Document any non-obvious config choices with a comment (`# Reason: ...`) above t
 ### Applying KDE defaults to a live system
 
 ```sh
-# Copy kdeglobals
 cp desktop-kde/defaults/kdeglobals ~/.config/kdeglobals
 
-# Copy colour scheme
 mkdir -p ~/.local/share/color-schemes
 cp desktop-kde/themes/colors/CentrexDark.colors ~/.local/share/color-schemes/
 
-# Reload Plasma
 kquitapp5 plasmashell && kstart5 plasmashell
 ```
 
 ### Applying GNOME defaults
 
 ```sh
-# Copy schema override
 sudo cp desktop-gnome/gsettings/centrex.gschema.override \
     /usr/share/glib-2.0/schemas/30_centrexos.gschema.override
 sudo glib-compile-schemas /usr/share/glib-2.0/schemas/
@@ -313,7 +424,6 @@ gsettings get org.gnome.desktop.interface color-scheme
 ### Testing the SDDM theme
 
 ```sh
-# Preview in a window (requires sddm-greeter and a running X/Wayland session)
 sudo sddm-greeter --test-mode --theme desktop-kde/sddm/centrex-sddm
 ```
 
@@ -340,7 +450,7 @@ ajv validate -s metadata/schema.json -d metadata/packages/dev.json
 
 When a user types `cxpkg install ff`, the alias resolver checks `metadata/aliases.json` first:
 
-```
+```text
 "ff" → "firefox"
 ```
 
@@ -357,7 +467,7 @@ CI runs on GitHub Actions. The workflow file is at `tooling/ci/build.yml`.
 ### Jobs
 
 | Job | Runner | What it checks |
-|---|---|---|
+| --- | --- | --- |
 | `build-core` | ubuntu-latest | fmt, clippy, build, test |
 | `build-cxpkg` | ubuntu-latest | fmt, clippy, build, test |
 | `build-installer` | ubuntu-latest | build only (UI tests not automated) |
@@ -392,22 +502,29 @@ git checkout main
 git pull
 ./tooling/scripts/ci-check.sh
 
-# 2. Run the release script
-./tooling/scripts/release.sh 0.2.0
+# 2. Run the release script (bumps versions, builds, packages, tags)
+./tooling/scripts/release.sh 0.3.0
 
-# 3. Push tag
+# 3. Push the tag
 git push --tags
 
-# 4. Build the ISO
-sudo VERSION=0.2.0 make iso
+# 4. Build the ISO (requires sudo for debootstrap)
+make iso VERSION=0.3.0
 
-# 5. Create GitHub Release
-gh release create v0.2.0 \
-    releases/centrexos-0.2.0-x86_64.tar.gz \
-    releases/centrexos-0.2.0-amd64.iso \
-    --title "CentrexOS v0.2.0" \
-    --notes "$(cat CHANGELOG.md | head -50)"
+# 5. Build the container image
+make container VERSION=0.3.0
+
+# 6. Create GitHub Release
+gh release create v0.3.0 \
+    releases/centrexos-0.3.0-x86_64.tar.gz \
+    releases/centrexos-0.3.0-amd64.iso \
+    releases/centrexos-0.3.0-container.tar.gz \
+    releases/centrexos-0.3.0-container.tar.gz.sha256 \
+    --title "CentrexOS v0.3.0" \
+    --notes "$(head -60 CHANGELOG.md)"
 ```
+
+The release script automatically calls `build_container_release` if Docker is present. If Docker is not available on the build machine, build the container image separately with `make container`.
 
 ### Version numbering
 
@@ -417,7 +534,7 @@ CentrexOS uses [Semantic Versioning](https://semver.org):
 - `MINOR` — new feature, new backend, new command
 - `PATCH` — bug fix, documentation update, dependency update
 
-Pre-release versions use the `-alpha`, `-beta`, `-rc.N` suffix: `0.2.0-rc.1`.
+Pre-release versions use the `-alpha`, `-beta`, `-rc.N` suffix: `0.3.0-rc.1`.
 
 ---
 
@@ -435,6 +552,30 @@ Logging levels: `error`, `warn`, `info`, `debug`, `trace`.
 
 ```sh
 RUST_LOG=debug centrex-core --status
+RUST_LOG=debug sudo centrex-core --daemon    # daemon with full trace
+```
+
+### Inspecting the API socket
+
+```sh
+# Check if daemon is running
+ls -la /run/centrex/core.sock
+
+# Send a raw request with socat (useful without the CLI binary)
+echo '{"cmd":"status"}' | socat - UNIX-CONNECT:/run/centrex/core.sock
+```
+
+### Container debugging
+
+```sh
+# Shell inside a running container as root (admin override only)
+docker exec -u root -it <container_id> bash
+
+# View daemon log
+docker exec <container_id> cat /var/log/centrex-core.log
+
+# Skip daemon to debug startup issues
+docker run -e CENTREX_DAEMON=0 -it centrexos:0.3.0 bash
 ```
 
 ### Installer — run without root
@@ -458,7 +599,6 @@ strace -e execve cxpkg install curl 2>&1 | grep apt-get
 ### Metadata validation errors
 
 ```sh
-# Find the first invalid JSON file
 find metadata -name "*.json" | while read f; do
     jq . "$f" > /dev/null 2>&1 || echo "Invalid: $f"
 done
